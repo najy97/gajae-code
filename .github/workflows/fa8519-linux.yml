@@ -1,0 +1,138 @@
+name: FA8519 Linux diagnostics
+on:
+  push:
+    branches: [diag/fa8519-linux-421b4e5]
+    paths: [.github/workflows/fa8519-linux.yml]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  diagnose:
+    if: github.repository == 'najy97/gajae-code'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 50
+    env:
+      CI_DEV_SOURCE_SHA: 421b4e531d374885881dc8b5567d00fffa1bd0ab
+      CI_DEV_PLAN_MODE: pr
+      GITHUB_BASE_SHA: 7e155063ab067287140562355ed6d1560c60acd6
+      SUITE: packages/coding-agent/test/fresh-audit/fresh-audit.test.ts
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ${{ env.CI_DEV_SOURCE_SHA }}
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6
+        with:
+          bun-version: '1.4.0'
+      - name: Match failed job setup
+        run: |
+          set -eu
+          test "$(git rev-parse HEAD)" = "$CI_DEV_SOURCE_SHA"
+          test "$(bun --version)" = 1.4.0
+          bash scripts/ci-install-system-deps.sh
+          bun install --frozen-lockfile
+      - name: Obtain original native producer archive
+        id: native
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if gh api repos/Yeachan-Heo/gajae-code/actions/artifacts/16933548561/zip > "$RUNNER_TEMP/native.zip"; then
+            echo '954df9bcfb538a9536c88f4663df27cc66b3110e4e0dd1781464a1402e870531  '"$RUNNER_TEMP/native.zip" | sha256sum -c -
+            unzip -o "$RUNNER_TEMP/native.zip" -d packages/natives/native
+            echo 'original=yes' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Original artifact inaccessible; rebuild from the same source.'
+            echo 'original=no' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: dtolnay/rust-toolchain@5b842231ba77f5c045dba54ac5560fed2db780e2
+        if: steps.native.outputs.original == 'no'
+        with:
+          toolchain: nightly-2026-08-12
+      - name: Rebuild only if upstream archive was unavailable
+        if: steps.native.outputs.original == 'no'
+        env:
+          CARGO_BUILD_JOBS: '4'
+          TARGET_VARIANTS: baseline modern
+          TARGET_PLATFORM: linux
+          TARGET_ARCH: x64
+        run: nice -n 10 bun run ci:build:native
+      - name: Verify native producer and limit test resources
+        run: |
+          set -eu
+          bun scripts/verify-diagnostic-artifact-provenance.ts --rebuild-from-sidecars packages/natives/native
+          bun scripts/verify-diagnostic-artifact-provenance.ts --verify packages/natives/native
+          free -m
+          df -h .
+          nproc
+          # Only the test subprocess enters this cgroup. Leave headroom for the Actions runner.
+          cg=/sys/fs/cgroup/fa8519
+          sudo mkdir "$cg"
+          awk '/^MemTotal:/{printf "%.0f\n",$2*1024*0.70}' /proc/meminfo | sudo tee "$cg/memory.max"
+          echo 0 | sudo tee "$cg/memory.swap.max"
+          echo 2048 | sudo tee "$cg/pids.max"
+          echo 1 | sudo tee "$cg/memory.oom.group"
+          mkdir "$RUNNER_TEMP/diag"
+      - name: Run original shard and trace individual test progress
+        shell: bash
+        run: |
+          set -eu
+          python3 -u - <<'PY'
+          import os, pathlib, subprocess, time, shutil, sys
+          P = pathlib.Path
+          cg = P('/sys/fs/cgroup/fa8519')
+          out = P(os.environ['RUNNER_TEMP']) / 'diag'
+          suite = os.environ['SUITE']
+          def sample():
+              mem = dict(line.split() for line in (cg/'memory.stat').read_text().splitlines())
+              metrics = [(int(mem[k]) >> 20) for k in ('anon','file','kernel_stack','slab')]
+              processes = []
+              for pid in (cg/'cgroup.procs').read_text().splitlines():
+                  try:
+                      proc = P('/proc')/pid
+                      rss = int((proc/'statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE') >> 20
+                      processes.append((rss,(proc/'comm').read_text().strip()[:24],len(list((proc/'fd').iterdir()))))
+                  except (OSError,IndexError,ValueError): pass
+              return f'memMiB={metrics} topRSS_name_fds={sorted(processes,reverse=True)[:2]} tasks={(cg/"pids.current").read_text().strip()} freeDiskMiB={shutil.disk_usage(".").free>>20}'
+          def run(label, args):
+              start=time.monotonic()
+              with (out/(label+'.log')).open('w') as log:
+                  def emit(line):
+                      print(label,line,flush=True); print(line,file=log,flush=True)
+                  emit('start '+str(args))
+                  cmd=['bash','-ec','echo $$ | sudo tee /sys/fs/cgroup/fa8519/cgroup.procs >/dev/null; exec timeout -k 15s 600s "$@"','diag',*args]
+                  with (out/(label+'.txt')).open('w') as stream:
+                      child=subprocess.Popen(cmd,stdout=stream,stderr=subprocess.STDOUT)
+                      while child.poll() is None:
+                          emit(f'{time.monotonic()-start:.1f}s '+sample())
+                          try: child.wait(timeout=3)
+                          except subprocess.TimeoutExpired: pass
+                  emit(f'exit={child.returncode} elapsed={time.monotonic()-start:.1f}s')
+                  for key in ('memory.events','pids.events','cpu.stat'):
+                      emit(key+' '+(cg/key).read_text().replace('\n',';'))
+                  for line in (out/(label+'.txt')).read_text(errors='replace').splitlines()[-18:]: emit(line[:240])
+                  return child.returncode
+          original=run('original',['bun','scripts/ci-dev-affected.ts','--task=test:'+suite])
+          # Only the second pass adds observational hooks; no changes to test bodies.
+          with P('scripts/test-preload-after-all.ts').open('a') as f:
+              f.write('''
+          import {beforeEach as diagStart,afterEach as diagEnd} from 'bun:test';
+          let n=0, started=0;
+          diagStart(()=>{started=performance.now(); console.error('BEGIN', ++n, Math.round(process.memoryUsage.rss()/1048576));});
+          diagEnd(()=>{console.error('END', n, Math.round(performance.now()-started), Math.round(process.memoryUsage.rss()/1048576));});
+          ''')
+          traced=run('traced',['bun','test',suite,'--reporter=junit','--reporter-outfile='+str(out/'suite.xml')])
+          sys.exit(1 if original or traced else 0)
+          PY
+      - name: Keep diagnostic evidence for one day
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: fa8519-linux-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/diag/
+          if-no-files-found: warn
+          retention-days: 1
