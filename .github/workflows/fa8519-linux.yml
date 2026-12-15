@@ -77,7 +77,9 @@ jobs:
           echo 2048 | sudo tee "$cg/pids.max"
           echo 1 | sudo tee "$cg/memory.oom.group"
           mkdir "$RUNNER_TEMP/diag"
-      - name: Trace live process families and per-test memory
+      - name: Compare the stock shard with broker autostart disabled for this step only
+        env:
+          GJC_SDK_BROKER_AUTOSTART: '0'
         shell: bash
         run: |
           set -eu
@@ -133,7 +135,19 @@ jobs:
                   with (out/(label+'.txt')).open(errors='replace') as stream:
                       for line in collections.deque(stream,maxlen=18): emit(line[:240].rstrip())
                   return child.returncode
-          # This job starts with an empty cgroup. Do not start another test while OOM cleanup runs.
+          # Unmodified sources first, same command and limits as the OOM run.
+          result=run('attach-only',['bun','scripts/ci-dev-affected.ts','--task=test:'+suite])
+          if result: sys.exit(1)
+          # Count distinct fixture directories and identify callers without exposing their paths.
+          ensure=P('packages/coding-agent/src/sdk/broker/ensure.ts')
+          entry='export function ensureBroker(settings: EnsureBrokerSettings): Promise<BrokerDiscovery> {'
+          source=ensure.read_text()
+          assert source.count(entry)==1
+          ensure.write_text(source.replace(entry,'const diagDirs = new Set<string>();\n'+entry+r'''
+              diagDirs.add(settings.agentDir);
+              const frames = new Error().stack?.match(/packages\/[\w/.\-]+\.[cm]?[jt]s:\d+:\d+/g) ?? [];
+              console.error('ENSURE', diagDirs.size, frames.slice(1,8).join(' '));
+          '''))
           with P('scripts/test-preload-after-all.ts').open('a') as f:
               f.write(r'''
           import {beforeEach as diagStart,afterEach as diagEnd} from 'bun:test';
