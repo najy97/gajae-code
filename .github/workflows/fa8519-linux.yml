@@ -77,16 +77,18 @@ jobs:
           echo 2048 | sudo tee "$cg/pids.max"
           echo 1 | sudo tee "$cg/memory.oom.group"
           mkdir "$RUNNER_TEMP/diag"
-      - name: Run original shard and trace individual test progress
+      - name: Trace live process families and per-test memory
         shell: bash
         run: |
           set -eu
           python3 -u - <<'PY'
-          import os, pathlib, subprocess, time, shutil, sys
+          import os, pathlib, subprocess, time, shutil, sys, re, collections
           P = pathlib.Path
           cg = P('/sys/fs/cgroup/fa8519')
           out = P(os.environ['RUNNER_TEMP']) / 'diag'
           suite = os.environ['SUITE']
+          known = set(subprocess.check_output(['git','ls-files'],text=True).splitlines())
+          seen = set()
           def sample():
               mem = dict(line.split() for line in (cg/'memory.stat').read_text().splitlines())
               metrics = [(int(mem[k]) >> 20) for k in ('anon','file','kernel_stack','slab')]
@@ -96,8 +98,22 @@ jobs:
                       proc = P('/proc')/pid
                       rss = int((proc/'statm').read_text().split()[1]) * os.sysconf('SC_PAGE_SIZE') >> 20
                       processes.append((rss,(proc/'comm').read_text().strip()[:24],len(list((proc/'fd').iterdir()))))
+                      if pid not in seen and processes[-1][1]=='bun':
+                          # Log only process IDs, tracked filenames and option names, never values or env.
+                          tokens=(proc/'cmdline').read_bytes().decode(errors='replace').split(chr(0))[1:]
+                          args=[]
+                          for arg in tokens:
+                              rel=arg.removeprefix(str(P.cwd())+'/').removeprefix('./')
+                              key=arg.partition('=')[0]
+                              if rel in known: args.append(rel)
+                              elif arg in ('run','test','exec','x','install'): args.append(arg)
+                              elif re.fullmatch(r'--?[a-zA-Z][a-zA-Z0-9-]{0,45}',key): args.append(key)
+                          parent=(proc/'stat').read_text().split()[3]
+                          print('BUN',pid,'parent',parent,'args',args[:10],flush=True)
+                          seen.add(pid)
                   except (OSError,IndexError,ValueError): pass
-              return f'memMiB={metrics} topRSS_name_fds={sorted(processes,reverse=True)[:2]} tasks={(cg/"pids.current").read_text().strip()} freeDiskMiB={shutil.disk_usage(".").free>>20}'
+              bun=[rss for rss,name,fd in processes if name=='bun']
+              return f'memMiB={metrics} topRSS_name_fds={sorted(processes,reverse=True)[:2]} bun_count={len(bun)} tasks={(cg/"pids.current").read_text().strip()} freeDiskMiB={shutil.disk_usage(".").free>>20}'
           def run(label, args):
               start=time.monotonic()
               with (out/(label+'.log')).open('w') as log:
@@ -109,24 +125,34 @@ jobs:
                       child=subprocess.Popen(cmd,stdout=stream,stderr=subprocess.STDOUT)
                       while child.poll() is None:
                           emit(f'{time.monotonic()-start:.1f}s '+sample())
-                          try: child.wait(timeout=3)
+                          try: child.wait(timeout=2)
                           except subprocess.TimeoutExpired: pass
                   emit(f'exit={child.returncode} elapsed={time.monotonic()-start:.1f}s')
                   for key in ('memory.events','pids.events','cpu.stat'):
                       emit(key+' '+(cg/key).read_text().replace('\n',';'))
-                  for line in (out/(label+'.txt')).read_text(errors='replace').splitlines()[-18:]: emit(line[:240])
+                  with (out/(label+'.txt')).open(errors='replace') as stream:
+                      for line in collections.deque(stream,maxlen=18): emit(line[:240].rstrip())
                   return child.returncode
-          original=run('original',['bun','scripts/ci-dev-affected.ts','--task=test:'+suite])
-          # Only the second pass adds observational hooks; no changes to test bodies.
+          # This job starts with an empty cgroup. Do not start another test while OOM cleanup runs.
           with P('scripts/test-preload-after-all.ts').open('a') as f:
-              f.write('''
+              f.write(r'''
           import {beforeEach as diagStart,afterEach as diagEnd} from 'bun:test';
           let n=0, started=0;
+          const originalSpawn=Bun.spawn;
+          Bun.spawn=new Proxy(originalSpawn,{apply(target, receiver, args){
+              const child=Reflect.apply(target,receiver,args);
+              const argv=Array.isArray(args[0])?args[0]:args[0]?.cmd;
+              if(/(?:^|\/)(?:bun|gjc|node)$/.test(argv?.[0]??'')) {
+                  const stack=new Error().stack?.match(/packages\/[\w/.\-]+\.[cm]?[jt]s:\d+:\d+/g)??[];
+                  console.error('SPAWN',n,child.pid,stack.slice(0,7).join(' '));
+              }
+              return child;
+          }});
           diagStart(()=>{started=performance.now(); console.error('BEGIN', ++n, Math.round(process.memoryUsage.rss()/1048576));});
           diagEnd(()=>{console.error('END', n, Math.round(performance.now()-started), Math.round(process.memoryUsage.rss()/1048576));});
           ''')
           traced=run('traced',['bun','test',suite,'--reporter=junit','--reporter-outfile='+str(out/'suite.xml')])
-          sys.exit(1 if original or traced else 0)
+          sys.exit(1 if traced else 0)
           PY
       - name: Keep diagnostic evidence for one day
         if: always()
